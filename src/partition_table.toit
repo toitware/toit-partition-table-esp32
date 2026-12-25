@@ -17,6 +17,14 @@ class PartitionTable:
   A data partition.
   */
   static PARTITION-TYPE-DATA ::= 0x01
+  /**
+  A bootloader partition.
+  */
+  static PARTITION-TYPE-BOOTLOADER ::= 0x02
+  /**
+  A partition with a partition table.
+  */
+  static PARTITION-TYPE-PARTITION-TABLE ::= 0x03
 
   /**
   The default app partition.
@@ -78,6 +86,10 @@ class PartitionTable:
   */
   static PARTITION-SUBTYPE-DATA-UNDEFINED ::= 0x06
   /**
+  A partition for the ESP HTTP server.
+  */
+  static PARTITION-SUBTYPE-DATA-ESPHTTPD ::= 0x80
+  /**
   A FAT filesystem partition.
   */
   static PARTITION-SUBTYPE-DATA-FAT ::= 0x81
@@ -119,10 +131,31 @@ class PartitionTable:
     "nvs_keys": PARTITION-SUBTYPE-DATA-NVS-KEYS,
     "efuse": PARTITION-SUBTYPE-DATA-EFUSE,
     "undefined": PARTITION-SUBTYPE-DATA-UNDEFINED,
+    "esphttpd": PARTITION-SUBTYPE-DATA-ESPHTTPD,
     "fat": PARTITION-SUBTYPE-DATA-FAT,
     "spiffs": PARTITION-SUBTYPE-DATA-SPIFFS,
     "littlefs": PARTITION-SUBTYPE-DATA-LITTLEFS,
   }
+
+  /**
+  Subtypes of the types $PARTITION-TYPE-BOOTLOADER and
+    $PARTITION-TYPE-PARTITION-TABLE.
+  */
+  static PARTITION-SUBTYPES-SYSTEM_ ::= {
+    "ota": 0x01,
+  }
+
+  static PARTITION-TYPES_ ::= {
+    "app": PARTITION-TYPE-APP,
+    "data": PARTITION-TYPE-DATA,
+    "bootloader": PARTITION-TYPE-BOOTLOADER,
+    "partition_table": PARTITION-TYPE-PARTITION-TABLE,
+  }
+
+  /**
+  The size of the flash area that is reserved for the partition table.
+  */
+  static TABLE-SIZE_ ::= 0x1000
 
   /**
   Flag to signal that a data partition should be encrypted.
@@ -177,11 +210,16 @@ class PartitionTable:
   Decodes a partition table.
 
   The given $bytes can be either a binary partition table or a CSV table.
+
+  In a CSV table, partitions without an offset are placed after the previous
+    partition. App partitions are aligned to 64KB, all others to 4KB. If the
+    first partition doesn't have an offset, then it is placed after the partition
+    table, which is at $table-offset.
   */
-  static decode bytes/ByteArray -> PartitionTable:
+  static decode bytes/ByteArray --table-offset/int=0x8000 -> PartitionTable:
     if bytes.size > 2 and bytes[..2] == Partition.MAGIC-BYTES:
       return decode-bin_ bytes
-    return decode-csv_ bytes
+    return decode-csv_ bytes --table-offset=table-offset
 
   static decode-bin_ bytes/ByteArray -> PartitionTable:
     table := PartitionTable
@@ -201,7 +239,12 @@ class PartitionTable:
       cursor = next
     throw "Malformed table - not terminated"
 
-  static decode-csv_ bytes/ByteArray -> PartitionTable:
+  /**
+  Decodes a CSV table.
+
+  Follows the rules of the ESP-IDF tool 'gen_esp32part.py'.
+  */
+  static decode-csv_ bytes/ByteArray --table-offset/int -> PartitionTable:
     // Something like:
     //    # Name,   Type, SubType,  Offset,    Size,     Flags
     //    # bootloader,,  ,         0x001000,  0x007000
@@ -211,7 +254,7 @@ class PartitionTable:
     //    phy_init, data, phy,      0x00f000,  0x001000,
     //    ota_0,    app,  ota_0,    0x010000,  0x1a0000,
     //    ota_1,    app,  ota_1,    0x1b0000,  0x1a0000,
-    //    nvs,      data, nvs,      0x350000,  0x010000,
+    //    nvs,      data, nvs,      0x350000,  64K,
     //    programs, 0x40, 0x00,     0x360000,  0x0a0000, encrypted
     //
     // Offsets may be missing, in which case they are calculated from the
@@ -224,7 +267,7 @@ class PartitionTable:
       trimmed := line.trim
       trimmed != "" and trimmed[0] != '#'
 
-    next-computed-offset/int? := null
+    next-free-offset/int := table-offset + TABLE-SIZE_
     lines.do: | line/string |
       parts := line.split ","
       if parts.size < 5: throw "Malformed CSV line"
@@ -232,39 +275,39 @@ class PartitionTable:
 
       name := parts[0]
 
-      type-string/string := parts[1]
-      type/int := ?
-      if type-string == "app": type = Partition.TYPE-APP
-      else if type-string == "data": type = Partition.TYPE-DATA
-      else if type-string.starts-with "0x": type = int.parse type-string[2..] --radix=16
-      else: type = int.parse type-string
+      type := parse-int_ parts[1] --keywords=PARTITION-TYPES_
 
-      subtypes-map/Map := type == Partition.TYPE-APP ? PARTITION-SUBTYPES-APP : PARTITION-SUBTYPES-DATA
-      subtype-string/string := parts[2]
+      subtypes := {:}
+      if type == PARTITION-TYPE-APP: subtypes = PARTITION-SUBTYPES-APP
+      else if type == PARTITION-TYPE-DATA: subtypes = PARTITION-SUBTYPES-DATA
+      else if type == PARTITION-TYPE-BOOTLOADER or type == PARTITION-TYPE-PARTITION-TABLE:
+        subtypes = PARTITION-SUBTYPES-SYSTEM_
+      subtype-string := parts[2]
       subtype/int := ?
-      if subtypes-map.contains subtype-string: subtype = subtypes-map[subtype-string]
-      else if subtype-string.starts-with "0x": subtype = int.parse subtype-string[2..] --radix=16
-      else: subtype = int.parse subtype-string
+      if subtype-string == "" and type != PARTITION-TYPE-APP:
+        subtype = PARTITION-SUBTYPE-DATA-UNDEFINED
+      else:
+        subtype = parse-int_ subtype-string --keywords=subtypes
 
       offset-string := parts[3]
       offset/int := ?
       if offset-string == "":
-        if not next-computed-offset: throw "Missing initial offset"
-        offset = next-computed-offset
-      else if offset-string.starts-with "0x": 
-        offset = int.parse offset-string[2..] --radix=16
-      else: 
-        offset = int.parse offset-string
+        alignment := type == PARTITION-TYPE-APP ? 0x10000 : 0x1000
+        offset = round-up next-free-offset alignment
+      else:
+        offset = parse-int_ offset-string
 
-      size-string := parts[4]
-      size/int := ?
-      if size-string.starts-with "0x": size = int.parse size-string[2..] --radix=16
-      else: size = int.parse size-string
+      size := parse-int_ parts[4]
+      // A negative size is the offset of the end of the partition.
+      if size < 0: size = -size - offset
+      if size < 0: throw "Malformed CSV line"
 
-      next-computed-offset = offset + size
+      next-free-offset = offset + size
 
       flags/int := 0
-      flag-strings := parts.size > 5 ? parts[5].split "+" : []
+      // The ESP-IDF separates flags with ':'.
+      // Earlier versions of this package only accepted '+'.
+      flag-strings := parts.size > 5 ? (parts[5].replace --all "+" ":").split ":" : []
       flag-strings.filter --in-place: it != ""
       flag-strings.do: | flag-string/string |
         if flag-string == "encrypted": flags |= FLAG-ENCRYPTED
@@ -282,6 +325,30 @@ class PartitionTable:
       table.add partition
 
     return table
+
+  /**
+  Parses the given $str as integer or as one of the $keywords.
+
+  Accepts hexadecimal numbers and the suffixes 'K' and 'M'.
+  */
+  static parse-int_ str/string --keywords/Map={:} -> int:
+    str = str.to-ascii-lower
+    keyword := keywords.get str
+    if keyword: return keyword
+
+    factor := 1
+    if str.ends-with "k": factor = 1024
+    else if str.ends-with "m": factor = 1024 * 1024
+    if factor != 1: str = str[..str.size - 1]
+
+    if str.starts-with "-":
+      factor = -factor
+      str = str[1..]
+
+    value := str.starts-with "0x"
+        ? int.parse str[2..] --radix=16
+        : int.parse str
+    return factor * value
 
   encode -> ByteArray:
     result := ByteArray 0x1000: 0xff
@@ -400,11 +467,12 @@ class Partition:
     return "$name-string $type-string $subtype-string $offset-string $size-string $flags-string\n"
 
   static decode-name_ bytes/ByteArray -> string:
+    // Names with 16 bytes are not terminated.
     zero := bytes.index-of 0
-    if zero < 0: throw "Malformed entry - name"
+    if zero < 0: zero = bytes.size
     return bytes[..zero].to-string-non-throwing
 
   encode-name_ -> ByteArray:
     bytes := name.to-byte-array
-    n := min 15 bytes.size
+    n := min 16 bytes.size
     return bytes[..n] + (ByteArray 16 - n)
